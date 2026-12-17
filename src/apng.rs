@@ -9,7 +9,8 @@ use crate::pipeline::write_png_chunk;
 /// Color-space and ancillary metadata carried alongside APNG pixel data, extracted
 /// from the input's PNG chunks and passed through to the encoded output untouched (P2:
 /// APNG never performs ICC normalization, so this is pure passthrough — no new
-/// color conversions are introduced here).
+/// color conversions are introduced here). The one exception: a GRAY iCCP cannot
+/// sit on the RGB output, so the pipeline swaps it for an equivalent RGB profile.
 ///
 /// The pHYs/eXIf/text fields mirror what the static path keeps in
 /// `PreservedMetadata`; `strip_ancillary` drops them for `--strip`.
@@ -112,16 +113,14 @@ pub fn decode_apng(input: &[u8]) -> Result<Option<ApngImage>, AppError> {
         let output = reader
             .next_frame(&mut buffer)
             .map_err(|e| AppError::Decode(format!("failed to decode APNG default image: {e}")))?;
-        validate_rgba8_output(&output)?;
+        let rgba = frame_output_to_rgba8(&output, &buffer)?;
         if output.width != width || output.height != height {
             return Err(AppError::Decode(format!(
                 "invalid APNG default image bounds: expected={}x{}, actual={}x{}",
                 width, height, output.width, output.height
             )));
         }
-        Some(ApngDefaultImage {
-            rgba: buffer[..output.buffer_size()].to_vec(),
-        })
+        Some(ApngDefaultImage { rgba })
     } else {
         None
     };
@@ -131,14 +130,13 @@ pub fn decode_apng(input: &[u8]) -> Result<Option<ApngImage>, AppError> {
         let output = reader.next_frame(&mut buffer).map_err(|e| {
             AppError::Decode(format!("failed to decode APNG frame {}: {e}", index + 1))
         })?;
-        validate_rgba8_output(&output)?;
+        let rgba = frame_output_to_rgba8(&output, &buffer)?;
         let frame_control = *reader.info().frame_control().ok_or_else(|| {
             AppError::Decode(format!(
                 "APNG frame {} missing frame control metadata",
                 index + 1
             ))
         })?;
-        let rgba = buffer[..output.buffer_size()].to_vec();
         validate_frame_bounds(
             width,
             height,
@@ -690,14 +688,49 @@ fn splice_cicp_after_ihdr(
     out
 }
 
-fn validate_rgba8_output(output: &png::OutputInfo) -> Result<(), AppError> {
-    if output.color_type != ColorType::Rgba || output.bit_depth != png::BitDepth::Eight {
+/// Convert one decoded frame to RGBA8. `normalize_to_color8() | ALPHA` expands
+/// palettes, strips 16-bit samples and adds an alpha channel, but leaves grayscale
+/// sources gray: Gray8/GrayA8/Gray16/GrayA16 (and gray + tRNS) all arrive as
+/// `GrayscaleAlpha` 8-bit, which is replicated into R, G and B here.
+fn frame_output_to_rgba8(output: &png::OutputInfo, buffer: &[u8]) -> Result<Vec<u8>, AppError> {
+    let data = &buffer[..output.buffer_size()];
+    if output.bit_depth != png::BitDepth::Eight {
         return Err(AppError::Decode(format!(
             "unsupported APNG output format: {:?} {:?}",
             output.color_type, output.bit_depth
         )));
     }
-    Ok(())
+    let pixels = output.width as usize * output.height as usize;
+    let rgba = match output.color_type {
+        ColorType::Rgba => data.to_vec(),
+        ColorType::GrayscaleAlpha => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[g, a]| [g, g, g, a])
+            .collect(),
+        ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        ColorType::Indexed => {
+            return Err(AppError::Decode(format!(
+                "unsupported APNG output format: {:?} {:?}",
+                output.color_type, output.bit_depth
+            )));
+        }
+    };
+    if rgba.len() != pixels * 4 {
+        return Err(AppError::Decode(format!(
+            "APNG frame buffer size mismatch: expected={}, actual={}",
+            pixels * 4,
+            rgba.len()
+        )));
+    }
+    Ok(rgba)
 }
 
 fn validate_frame(

@@ -261,6 +261,9 @@ fn process_apng(
     if options.strip {
         apng.color_metadata.strip_ancillary();
     }
+    // Every encoded APNG is RGB (palette or RGBA), so a gray source's GRAY iCCP is
+    // swapped for an equivalent RGB profile, as on the still-image path.
+    replace_gray_icc_for_rgb_apng(&mut apng);
 
     let t_quantize = Instant::now();
     // Detect input characteristics to skip unnecessary re-encoding
@@ -1630,6 +1633,39 @@ fn replace_gray_icc_for_rgb_output(rgba: &mut [u8], metadata: &mut PreservedMeta
     }
 }
 
+/// APNG counterpart of [`replace_gray_icc_for_rgb_output`]: the profile and pixels
+/// live in [`crate::apng::ApngImage`] (every frame plus the default image).
+fn replace_gray_icc_for_rgb_apng(apng: &mut crate::apng::ApngImage) {
+    let Some(gray_profile) = apng
+        .color_metadata
+        .icc_profile
+        .as_deref()
+        .and_then(parse_gray_profile)
+    else {
+        return;
+    };
+    let metadata = &mut apng.color_metadata;
+    if let Some(rgb_icc) = rgb_equivalent_of_gray_profile(&gray_profile) {
+        metadata.icc_profile = Some(rgb_icc);
+        return;
+    }
+    // LUT-based gray profile: convert the pixels to sRGB. The transform either
+    // builds or not, so the first buffer decides for all of them.
+    let mut buffers: Vec<&mut Vec<u8>> = apng.frames.iter_mut().map(|f| &mut f.rgba).collect();
+    if let Some(default_image) = apng.default_image.as_mut() {
+        buffers.push(&mut default_image.rgba);
+    }
+    let converted = buffers
+        .into_iter()
+        .all(|rgba| transform_gray_rgba_to_srgb(rgba, &gray_profile));
+    if converted {
+        metadata.source_gamma = None;
+        metadata.source_chromaticities = None;
+        metadata.srgb = Some(png::SrgbRenderingIntent::Perceptual);
+    }
+    metadata.icc_profile = None;
+}
+
 fn build_rgb_profile_from_png_chromaticities(
     chroma: png::SourceChromaticities,
     gamma: f64,
@@ -2635,6 +2671,128 @@ mod tests {
                 assert!(
                     channel.abs_diff(expected) <= 1,
                     "value {v}: converted to {px:?}, expected ~{expected}"
+                );
+            }
+        }
+    }
+
+    /// Three-frame grayscale APNG (`alpha`/`sixteen` select Gray8, GrayA8, Gray16,
+    /// GrayA16) with distinct frame delays, `num_plays = 2` and an optional iCCP.
+    fn encode_test_gray_apng(alpha: bool, sixteen: bool, icc: Option<Vec<u8>>) -> Vec<u8> {
+        let (width, height) = (16u32, 8u32);
+        let mut out = Vec::new();
+        let mut info = png::Info::default();
+        info.width = width;
+        info.height = height;
+        info.color_type = if alpha {
+            png::ColorType::GrayscaleAlpha
+        } else {
+            png::ColorType::Grayscale
+        };
+        info.bit_depth = if sixteen {
+            png::BitDepth::Sixteen
+        } else {
+            png::BitDepth::Eight
+        };
+        info.icc_profile = icc.map(std::borrow::Cow::Owned);
+        let mut encoder = png::Encoder::with_info(&mut out, info).expect("with_info");
+        encoder.set_animated(3, 2).expect("set_animated");
+        let mut writer = encoder.write_header().expect("write header");
+        for (frame, delay) in [(0u32, 10u16), (1, 20), (2, 30)] {
+            writer.set_frame_delay(delay, 100).expect("set delay");
+            let mut data = Vec::new();
+            for y in 0..height {
+                for x in 0..width {
+                    let v = ((x * 16 + y * 4 + frame * 40) % 256) as u8;
+                    if sixteen {
+                        data.extend_from_slice(&[v, v]);
+                    } else {
+                        data.push(v);
+                    }
+                    if alpha {
+                        let a = if x == 0 { 0 } else { 255 };
+                        if sixteen {
+                            data.extend_from_slice(&[a, a]);
+                        } else {
+                            data.push(a);
+                        }
+                    }
+                }
+            }
+            writer.write_image_data(&data).expect("write frame");
+        }
+        writer.finish().expect("finish");
+        out
+    }
+
+    #[test]
+    fn gray_apng_decodes_every_frame_as_rgba() {
+        for alpha in [false, true] {
+            for sixteen in [false, true] {
+                let input = encode_test_gray_apng(alpha, sixteen, None);
+                let apng = crate::apng::decode_apng(&input)
+                    .expect("decode gray APNG")
+                    .expect("input is animated");
+                assert_eq!(apng.frames.len(), 3, "alpha={alpha}, 16-bit={sixteen}");
+                assert_eq!(apng.num_plays, 2);
+                let delays: Vec<_> = apng
+                    .frames
+                    .iter()
+                    .map(|f| (f.delay_num, f.delay_den))
+                    .collect();
+                assert_eq!(delays, [(10, 100), (20, 100), (30, 100)]);
+                for (i, frame) in apng.frames.iter().enumerate() {
+                    assert_eq!(frame.rgba.len(), 16 * 8 * 4);
+                    // Pixel (3, 1): gray replicated into R, G, B; opaque.
+                    let px = &frame.rgba[(16 + 3) * 4..(16 + 3) * 4 + 4];
+                    let v = ((3 * 16 + 4 + i as u32 * 40) % 256) as u8;
+                    assert_eq!(px, [v, v, v, 255], "alpha={alpha}, 16-bit={sixteen}");
+                    if alpha {
+                        assert_eq!(frame.rgba[3], 0, "alpha channel kept");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gray_apng_stays_animated_and_drops_gray_iccp_on_output() {
+        let gray = gray_power_profile(1.0);
+        for alpha in [false, true] {
+            for sixteen in [false, true] {
+                let input =
+                    encode_test_gray_apng(alpha, sixteen, Some(gray.icc().expect("gray icc")));
+                // `strip` forces a re-encode even when the output would not shrink.
+                let result = process_png_bytes(
+                    &input,
+                    PipelineOptions {
+                        no_icc: true,
+                        strip: true,
+                        ..PipelineOptions::default()
+                    },
+                )
+                .expect("process gray APNG");
+                let out = crate::apng::decode_apng(&result.png_data)
+                    .expect("decode output")
+                    .expect("output is still an APNG");
+                assert_eq!(out.frames.len(), 3, "alpha={alpha}, 16-bit={sixteen}");
+                assert_eq!(out.num_plays, 2);
+                let delays: Vec<_> = out
+                    .frames
+                    .iter()
+                    .map(|f| (f.delay_num, f.delay_den))
+                    .collect();
+                assert_eq!(delays, [(10, 100), (20, 100), (30, 100)]);
+
+                let decoder = png::Decoder::new(Cursor::new(&result.png_data[..]));
+                let reader = decoder.read_info().expect("read output info");
+                assert_eq!(reader.info().color_type, png::ColorType::Indexed);
+                let icc = output_icc(&result.png_data).expect("output keeps an iCCP profile");
+                let out_profile = Profile::new_icc(&icc).expect("parse output profile");
+                assert_eq!(
+                    out_profile.color_space(),
+                    ColorSpaceSignature::RgbData,
+                    "indexed APNG must not carry a GRAY profile (alpha={alpha}, 16-bit={sixteen})"
                 );
             }
         }
