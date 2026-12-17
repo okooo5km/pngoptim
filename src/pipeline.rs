@@ -1,5 +1,8 @@
 use image::ImageFormat;
-use lcms2::{CIExyY, CIExyYTRIPLE, Intent, PixelFormat, Profile, ToneCurve, Transform};
+use lcms2::{
+    CIExyY, CIExyYTRIPLE, ColorSpaceSignature, Intent, PixelFormat, Profile, Tag, TagSignature,
+    ToneCurve, Transform,
+};
 use std::fs;
 use std::io::BufWriter;
 use std::io::Cursor;
@@ -164,6 +167,15 @@ fn process_png_bytes_in_pool(
             input_metadata.as_ref(),
             metadata.as_mut(),
         )?;
+    }
+    // The output is always indexed (an RGB palette), and an iCCP profile must match
+    // the image's colour type: a GRAY profile on a palette image is invalid, and
+    // decoders such as ImageIO ignore it and read the gray values as sRGB (a Generic
+    // Gray / linear gray source visibly changes tone). Swap a GRAY profile that is
+    // still headed for the output (`--no-icc`, or normalization skipped) for an RGB
+    // profile that renders the same neutrals.
+    if let Some(metadata) = metadata.as_mut() {
+        replace_gray_icc_for_rgb_output(rgba.as_mut(), metadata);
     }
     let (width, height) = rgba.dimensions();
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
@@ -1485,6 +1497,30 @@ fn normalize_rgba_with_profile(
     input_profile: &Profile,
     output_metadata: Option<&mut PreservedMetadata>,
 ) -> Result<(), AppError> {
+    let converted = if input_profile.color_space() == ColorSpaceSignature::GrayData {
+        // A GRAY profile cannot drive an RGBA transform. Prefer its RGB equivalent
+        // (exact for the replicated gray samples, and lcms2's GRAY_8 path loses
+        // precision near black); fall back to converting the gray channel directly.
+        match rgb_equivalent_of_gray_profile(input_profile)
+            .and_then(|icc| Profile::new_icc(&icc).ok())
+        {
+            Some(rgb_profile) => transform_rgba_to_srgb(rgba, &rgb_profile),
+            None => transform_gray_rgba_to_srgb(rgba, input_profile),
+        }
+    } else {
+        transform_rgba_to_srgb(rgba, input_profile)
+    };
+    if !converted {
+        return Ok(());
+    }
+
+    if let Some(output_metadata) = output_metadata {
+        mark_metadata_as_srgb(output_metadata);
+    }
+    Ok(())
+}
+
+fn transform_rgba_to_srgb(rgba: &mut [u8], input_profile: &Profile) -> bool {
     let srgb_profile = Profile::new_srgb();
     let Ok(transform) = Transform::<u8, u8>::new(
         input_profile,
@@ -1493,17 +1529,105 @@ fn normalize_rgba_with_profile(
         PixelFormat::RGBA_8,
         Intent::Perceptual,
     ) else {
-        return Ok(());
+        return false;
     };
     transform.transform_in_place(rgba);
+    true
+}
 
-    if let Some(output_metadata) = output_metadata {
-        output_metadata.source_gamma = None;
-        output_metadata.source_chromaticities = None;
-        output_metadata.srgb = Some(png::SrgbRenderingIntent::Perceptual);
-        output_metadata.icc_profile = None;
+fn mark_metadata_as_srgb(output_metadata: &mut PreservedMetadata) {
+    output_metadata.source_gamma = None;
+    output_metadata.source_chromaticities = None;
+    output_metadata.srgb = Some(png::SrgbRenderingIntent::Perceptual);
+    output_metadata.icc_profile = None;
+}
+
+/// Convert RGBA pixels whose gray value is described by a GRAY profile to sRGB.
+/// The source is grayscale, so the red channel carries the gray sample (the
+/// decoder replicates it into G and B). Alpha is kept. Returns `false` (pixels
+/// untouched) when lcms2 cannot build the transform.
+fn transform_gray_rgba_to_srgb(rgba: &mut [u8], gray_profile: &Profile) -> bool {
+    let srgb_profile = Profile::new_srgb();
+    let Ok(transform) = Transform::<u8, [u8; 3]>::new(
+        gray_profile,
+        PixelFormat::GRAY_8,
+        &srgb_profile,
+        PixelFormat::RGB_8,
+        Intent::Perceptual,
+    ) else {
+        return false;
+    };
+    let gray: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
+    let mut rgb = vec![[0u8; 3]; gray.len()];
+    transform.transform_pixels(&gray, &mut rgb);
+    for (px, out) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb) {
+        px[..3].copy_from_slice(&out);
     }
-    Ok(())
+    true
+}
+
+/// Parse `icc`, returning the profile only when its colour space is `GRAY`.
+pub(crate) fn parse_gray_profile(icc: &[u8]) -> Option<Profile> {
+    let profile = Profile::new_icc(icc).ok()?;
+    (profile.color_space() == ColorSpaceSignature::GrayData).then_some(profile)
+}
+
+/// Build an RGB matrix/TRC profile that renders every neutral pixel (R = G = B = v)
+/// exactly as `gray_profile` renders the gray value v: all three channels share the
+/// gray tone curve and the colorants (sRGB primaries adapted to the D50 PCS white)
+/// add up to the PCS white, so `XYZ(v, v, v) = kTRC(v) · D50` — the same PCS value a
+/// GRAY profile produces. Returns `None` when the profile has no `kTRC` tag (LUT-based
+/// gray profiles).
+pub(crate) fn rgb_equivalent_of_gray_profile(gray_profile: &Profile) -> Option<Vec<u8>> {
+    let Tag::ToneCurve(curve) = gray_profile.read_tag(TagSignature::GrayTRCTag) else {
+        return None;
+    };
+    let curve = curve.to_owned();
+    let d50 = CIExyY {
+        x: 0.3457,
+        y: 0.3585,
+        Y: 1.0,
+    };
+    let srgb_primaries = CIExyYTRIPLE {
+        Red: CIExyY {
+            x: 0.64,
+            y: 0.33,
+            Y: 1.0,
+        },
+        Green: CIExyY {
+            x: 0.30,
+            y: 0.60,
+            Y: 1.0,
+        },
+        Blue: CIExyY {
+            x: 0.15,
+            y: 0.06,
+            Y: 1.0,
+        },
+    };
+    let mut profile = Profile::new_rgb(&d50, &srgb_primaries, &[&curve, &curve, &curve]).ok()?;
+    // Keep the source's name so the profile stays recognisable in colour pickers.
+    if let Tag::MLU(description) = gray_profile.read_tag(TagSignature::ProfileDescriptionTag) {
+        profile.write_tag(TagSignature::ProfileDescriptionTag, Tag::MLU(description));
+    }
+    profile.icc().ok()
+}
+
+/// Indexed output cannot carry a GRAY `iCCP` profile. Replace it with an equivalent RGB
+/// profile (pixels untouched); for a LUT-based gray profile with no tone curve, convert
+/// the pixels to sRGB instead. If even that fails the profile is dropped so the output
+/// stays a valid PNG.
+fn replace_gray_icc_for_rgb_output(rgba: &mut [u8], metadata: &mut PreservedMetadata) {
+    let Some(gray_profile) = metadata.icc_profile.as_deref().and_then(parse_gray_profile) else {
+        return;
+    };
+    if let Some(rgb_icc) = rgb_equivalent_of_gray_profile(&gray_profile) {
+        metadata.icc_profile = Some(rgb_icc);
+    } else if transform_gray_rgba_to_srgb(rgba, &gray_profile) {
+        mark_metadata_as_srgb(metadata);
+    } else {
+        metadata.icc_profile = None;
+    }
 }
 
 fn build_rgb_profile_from_png_chromaticities(
@@ -1561,12 +1685,14 @@ fn apply_posterize_palette(palette: &mut [[u8; 4]], bits: u8) {
 
 #[cfg(test)]
 mod tests {
-    use lcms2::Profile;
+    use image::ImageFormat;
+    use lcms2::{CIExyY, ColorSpaceSignature, Intent, PixelFormat, Profile, ToneCurve, Transform};
+    use std::io::Cursor;
 
     use super::{
         PipelineOptions, PreservedMetadata, apply_posterize_palette, indexed_bit_depth,
         normalize_rgba_to_srgb_if_needed, pack_indices_by_bit_depth, process_png_bytes,
-        remapped_rgba_from_indices, skip_if_larger_max_file_size,
+        remapped_rgba_from_indices, rgb_equivalent_of_gray_profile, skip_if_larger_max_file_size,
     };
 
     #[test]
@@ -2337,5 +2463,180 @@ mod tests {
                 .expect("decode output PNG")
                 .to_rgba8();
         assert_eq!(decoded.into_raw(), rgba);
+    }
+
+    /// Gray profile with a pure power-law tone curve (gamma 1.8 = Generic Gray,
+    /// 1.0 = linear gray), the non-2.2 gray profiles that exposed the bug.
+    fn gray_power_profile(gamma: f64) -> Profile {
+        let d50 = CIExyY {
+            x: 0.3457,
+            y: 0.3585,
+            Y: 1.0,
+        };
+        Profile::new_gray(&d50, &ToneCurve::new(gamma)).expect("build gray profile")
+    }
+
+    /// 8-bit grayscale (optionally gray + alpha) PNG with a GRAY iCCP profile.
+    fn encode_test_gray_png(
+        width: u32,
+        height: u32,
+        samples: &[u8],
+        alpha: bool,
+        icc: Vec<u8>,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut info = png::Info::default();
+        info.width = width;
+        info.height = height;
+        info.color_type = if alpha {
+            png::ColorType::GrayscaleAlpha
+        } else {
+            png::ColorType::Grayscale
+        };
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = Some(std::borrow::Cow::Owned(icc));
+        let encoder = png::Encoder::with_info(&mut out, info).expect("with_info");
+        let mut writer = encoder.write_header().expect("write header");
+        writer.write_image_data(samples).expect("write image data");
+        drop(writer);
+        out
+    }
+
+    /// Analytic sRGB encoding of a power-law gray value (what ColorSync shows).
+    fn expected_srgb_for_power_gray(gamma: f64, value: u8) -> u8 {
+        let y = (f64::from(value) / 255.0).powf(gamma);
+        let encoded = if y <= 0.003_130_8 {
+            12.92 * y
+        } else {
+            1.055 * y.powf(1.0 / 2.4) - 0.055
+        };
+        (encoded * 255.0).round() as u8
+    }
+
+    fn render_rgb_to_srgb(profile: &Profile, value: [u8; 3]) -> [u8; 3] {
+        let transform = Transform::<[u8; 3], [u8; 3]>::new(
+            profile,
+            PixelFormat::RGB_8,
+            &Profile::new_srgb(),
+            PixelFormat::RGB_8,
+            Intent::Perceptual,
+        )
+        .expect("RGB -> sRGB transform");
+        let mut out = [[0u8; 3]; 1];
+        transform.transform_pixels(&[value], &mut out);
+        out[0]
+    }
+
+    fn output_icc(png_bytes: &[u8]) -> Option<Vec<u8>> {
+        let decoder = png::Decoder::new(Cursor::new(png_bytes));
+        let reader = decoder.read_info().expect("read output info");
+        reader.info().icc_profile.as_ref().map(|v| v.to_vec())
+    }
+
+    #[test]
+    fn rgb_equivalent_of_gray_profile_renders_neutrals_like_the_gray_profile() {
+        for gamma in [1.0, 1.8, 2.2] {
+            let gray = gray_power_profile(gamma);
+            let rgb_icc = rgb_equivalent_of_gray_profile(&gray).expect("gray profile has kTRC");
+            let rgb = Profile::new_icc(&rgb_icc).expect("parse RGB equivalent");
+            assert_eq!(rgb.color_space(), ColorSpaceSignature::RgbData);
+            for v in 0..=255u8 {
+                let expected = expected_srgb_for_power_gray(gamma, v);
+                let actual = render_rgb_to_srgb(&rgb, [v, v, v]);
+                for channel in actual {
+                    assert!(
+                        channel.abs_diff(expected) <= 1,
+                        "gamma {gamma}, value {v}: RGB equivalent renders {actual:?}, gray profile {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gray_iccp_source_with_no_icc_gets_equivalent_rgb_profile_on_palette_output() {
+        // Four gray levels: the palette is lossless, so any tone change comes from
+        // the colour profile, not from quantization.
+        let levels = [0u8, 64, 128, 255];
+        for alpha in [false, true] {
+            for gamma in [1.0, 1.8] {
+                let gray = gray_power_profile(gamma);
+                let samples: Vec<u8> = levels
+                    .iter()
+                    .flat_map(|&v| if alpha { vec![v, 255] } else { vec![v] })
+                    .collect();
+                let input =
+                    encode_test_gray_png(4, 1, &samples, alpha, gray.icc().expect("gray icc"));
+                let result = process_png_bytes(
+                    &input,
+                    PipelineOptions {
+                        no_icc: true,
+                        ..PipelineOptions::default()
+                    },
+                )
+                .expect("process gray PNG with --no-icc");
+
+                let icc = output_icc(&result.png_data).expect("output keeps an iCCP profile");
+                let out_profile = Profile::new_icc(&icc).expect("parse output profile");
+                assert_eq!(
+                    out_profile.color_space(),
+                    ColorSpaceSignature::RgbData,
+                    "indexed output must not carry a GRAY profile (alpha={alpha}, gamma={gamma})"
+                );
+
+                let decoded =
+                    image::load_from_memory_with_format(&result.png_data, ImageFormat::Png)
+                        .expect("decode output")
+                        .to_rgba8();
+                for (x, &v) in levels.iter().enumerate() {
+                    let px = decoded.get_pixel(x as u32, 0).0;
+                    assert_eq!(
+                        [px[0], px[1], px[2]],
+                        [v, v, v],
+                        "pixels stay untouched under --no-icc"
+                    );
+                    let expected = expected_srgb_for_power_gray(gamma, v);
+                    let actual = render_rgb_to_srgb(&out_profile, [v, v, v]);
+                    for channel in actual {
+                        assert!(
+                            channel.abs_diff(expected) <= 1,
+                            "alpha={alpha} gamma={gamma} value={v}: output renders {actual:?}, source {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gray_iccp_source_is_normalized_to_srgb_without_no_icc() {
+        let levels = [0u8, 64, 128, 255];
+        let gray = gray_power_profile(1.0);
+        let input = encode_test_gray_png(4, 1, &levels, false, gray.icc().expect("gray icc"));
+        let result =
+            process_png_bytes(&input, PipelineOptions::default()).expect("process gray PNG");
+
+        let types = chunk_types(&result.png_data);
+        assert!(
+            types.contains(b"sRGB"),
+            "normalized output is tagged sRGB: {types:?}"
+        );
+        assert!(
+            !types.contains(b"iCCP"),
+            "GRAY iCCP must not survive: {types:?}"
+        );
+        let decoded = image::load_from_memory_with_format(&result.png_data, ImageFormat::Png)
+            .expect("decode output")
+            .to_rgba8();
+        for (x, &v) in levels.iter().enumerate() {
+            let expected = expected_srgb_for_power_gray(1.0, v);
+            let px = decoded.get_pixel(x as u32, 0).0;
+            for channel in &px[..3] {
+                assert!(
+                    channel.abs_diff(expected) <= 1,
+                    "value {v}: converted to {px:?}, expected ~{expected}"
+                );
+            }
+        }
     }
 }
