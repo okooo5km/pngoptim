@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Refuse to push main or a release tag unless scripts/preflight.sh passes.
+# Enabled by running scripts/preflight.sh once per clone.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+gate=0
+while read -r local_ref local_sha remote_ref _remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/tags/v*) ;;
+    *) continue ;;
+  esac
+  [[ "$local_sha" =~ ^0+$ ]] && continue   # deletion
+  if [[ "$(git rev-parse "$local_sha^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+    echo "pre-push: $local_ref is not HEAD, preflight cannot check it" >&2
+    exit 1
+  fi
+  gate=1
+done
+
+if [[ $gate -eq 1 ]]; then
+  echo "pre-push: main/release push, running scripts/preflight.sh" >&2
+  scripts/preflight.sh </dev/null
+fi
